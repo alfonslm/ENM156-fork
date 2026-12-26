@@ -116,6 +116,17 @@ for want of training, since it has more weights:
 | clarity | 0.659 | 0.674 | 0.668 | 0.688 | 0.681 |
 | real noises: clarity | 0.453 | 0.459 | 0.456 | 0.464 | 0.463 |
 
+**On the three-mic model it isn't worth it.** Stage 7 locked, its hum filter on, 0.1 s of past sound, no extra delay, 2,000 recordings,
+5 rounds with the reward and 5 without, one run, 40 scenes at -3 dB with echoes, change against stage 7 alone:
+
+| | removed 30-80 Hz | removed below 600 Hz | clarity |
+|---|---|---|---|
+| 50 Hz hums | +4.4 dB | +0.3 dB | +0.006 |
+| brown noise | +1.5 dB | -0.7 dB | -0.001 |
+| real noises | +1.2 dB | -0.3 dB | -0.001 |
+
+At 100-200 Hz it removes 0.7 (real noises) to 1.6 dB (brown noise) less than stage 7 alone. The past frames it mixes are the first microphone's only.
+
 `rumble.py` makes this comparison, `late_level.py` measures how loud the late output is.
 
 ## Goals
