@@ -1,7 +1,7 @@
 """
-Compares one-microphone models on low rumble: how many dB of the noise each one
+Compares models on low rumble: how many dB of the noise each one
 removes per frequency range, on the same scenes (the talkers and noises are the test's, no
-model was trained on them). Noise counts where it is louder than the voice, as in score.py,
+model was trained on them; each model hears the microphones it was trained with, for one microphone the first). Noise counts where it is louder than the voice, as in score.py,
 and what is left of it includes damage to the voice there.
 
   .venv/bin/python -m curriculum.rumble SOUNDS OUT --model regular=a.pt --model late=b.pt
@@ -22,14 +22,14 @@ import soundfile
 import torch
 
 from evaluate import compute_stoi
-from denoiser.features import synthesis
-from twomic.inputs import add_late, enhance, features
+from denoiser import pipeline
+from twomic.inputs import enhance
 from twomic.make_scenes import endless_speech, wav_noise, wav_speech
 from twomic.model import load_checkpoint
 from twomic.scene import NoisePool, scene_parts
 from twomic.settings import load_settings
 
-from .score import si_sdr
+from .score import PLACES, listens_at, position, si_sdr
 
 KINDS = {"rumble": ("noise_coloured", ["brown"]), "hum": ("noise_hum", None), "hum at 50 Hz": ("noise_hum50", None), "pink": ("noise_coloured", ["pink"]),
          "white": ("noise_coloured", ["white"]), "real": ("noise_all", None)}  # real noises were in neither stage
@@ -43,10 +43,16 @@ def spectrum(wav):
     return np.fft.rfft(frames * np.hanning(FRAME), axis=1)
 
 
-def muted(model, wavs, own):
+class Muted(torch.nn.Module):
     """The first output alone of a model with a late one."""
-    spec, x = features(wavs, own)
-    return synthesis(add_late(model(x), x, spec, own)[0], own["stft"], wavs.shape[-1])
+
+    def __init__(self, model, own):
+        super().__init__()
+        self.model, self.first = model, pipeline.io_sizes(own)[1]
+
+    def forward(self, x):
+        out = self.model(x)
+        return torch.cat([out[..., :self.first], 0 * out[..., self.first:]], dim=-1)
 
 
 def db(a, b):
@@ -76,9 +82,9 @@ def main():
     ap.add_argument("--level", type=float, default=-3)
     ap.add_argument("--echoes", action="store_true", help="Rooms with echoes, which stages 1 and 2 don't have.")
     args = ap.parse_args()
-    cfg = load_settings(["scene.places=[0.0,0.0107]"] + ([] if args.echoes else ["scene.rt60=[0,0]"]))
+    cfg = load_settings([f"scene.places={PLACES}"] + ([] if args.echoes else ["scene.rt60=[0,0]"]))
     cfg["scene"]["snr"] = [args.level, args.level]
-    sr, length = 16000, 64000
+    sr, length, everywhere = 16000, 64000, [position(p) for p in PLACES]
     models = {m.partition("=")[0]: load_checkpoint(m.partition("=")[2], cfg, torch.device("cpu")) for m in args.model}
     speakers = wav_speech(args.sounds / "test" / "speech", sr)
     args.out.mkdir(parents=True, exist_ok=True)
@@ -92,13 +98,15 @@ def main():
             talk, rng = endless_speech(speakers, length, sr, random.Random(11), cfg), np.random.default_rng(11)
             for i in range(args.count):
                 heard, voice, _, _ = scene_parts(next(talk)[1], noises, cfg, rng, None)
-                heard, voice = heard[:, 0].astype("float32"), voice.astype("float32")
+                mics, voice = heard.T.astype("float32"), voice.astype("float32")
+                heard = mics[0]
                 sounds = {"untouched": heard}
                 for name, (model, own) in models.items():
+                    wavs = torch.from_numpy(mics[[everywhere.index(p) for p in listens_at(own)]])
                     with torch.no_grad():
-                        sounds[name] = enhance(model.eval(), torch.from_numpy(heard)[None], own).numpy()
+                        sounds[name] = enhance(model.eval(), wavs, own).numpy()
                         if own["twomic"]["late_channels"]:
-                            sounds[f"{name} muted"] = muted(model, torch.from_numpy(heard)[None], own).numpy()
+                            sounds[f"{name} muted"] = enhance(Muted(model, own), wavs, own).numpy()
                 for name, wav in sounds.items():
                     jobs.setdefault((kind, name), []).append(pool.submit(score, heard, voice, wav, sr))
                 if i == 0:
