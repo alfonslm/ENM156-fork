@@ -87,6 +87,18 @@ muting the late output gives exactly that model. With `late_taps=10` the late ou
 
 So the reward helps only while it is on, and the 4 ms cost more than half of the gain: the past frames are what
 helps. Training the 8 ms model alone for as long changed clarity by -0.015 to +0.002.
+
+**0.1 s instead of 40 ms of past sound** (`late_taps=25`, same two passes) helps hums and costs a little elsewhere, perhaps
+for want of training, since it has more weights:
+
+| | 8 ms alone | 40 ms, 4 ms late | 0.1 s, 4 ms late | 40 ms, no delay | 0.1 s, no delay |
+|---|---|---|---|---|---|
+| 50 Hz hums: removed 30-80 Hz | 15.8 dB | 17.8 dB | 18.6 dB | 21.0 dB | 22.1 dB |
+| clarity | 0.675 | 0.672 | 0.676 | 0.670 | 0.678 |
+| brown: removed below 600 Hz | 10.6 dB | 10.8 dB | 10.6 dB | 11.8 dB | 11.4 dB |
+| clarity | 0.659 | 0.674 | 0.668 | 0.688 | 0.681 |
+| real noises: clarity | 0.453 | 0.459 | 0.456 | 0.464 | 0.463 |
+
 `rumble.py` makes this comparison, `late_level.py` measures how loud the late output is.
 
 ## Goals
