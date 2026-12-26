@@ -70,7 +70,7 @@ of the older models at once, so both are scored on the same scenes.
 
 Any one-ear model can be scored: `python -m curriculum.score SOUNDS --model NAME=model.pt --records records/`.
 The table shows clarity, SNR and SI-SDR before and after the model. `--samples samples/`
-also saves a few scenes as separate `-dry.wav`, `-before.wav` and `-after.wav` files.
+also saves a few scenes as separate files: `-target.wav` (what a model should give), `-dry.wav` (the sound as recorded) and one ending in the model's name.
 
 Each record also gives the hours of recordings behind the model (`training_hours`): `real` is all of them, `counted`
 is the newest stage's plus 80 % of all earlier ones', because those mostly make it learn faster, or

@@ -167,7 +167,7 @@ def main():
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--records", type=Path, help="Folder for a record per model.")
-    ap.add_argument("--samples", type=Path, help="Folder for sounds dry, before and after, in a folder per model.")
+    ap.add_argument("--samples", type=Path, help="Folder for the target, the dry sound and the model's, in a folder per model.")
     ap.add_argument("--hours", type=float, nargs=2, metavar=("REAL", "COUNTED"), help="Hours of recordings the model was "
                     "trained on, for the record: all of them, and with less for those before the newest stage (run.py).")
     add_config_args(ap)
@@ -245,7 +245,8 @@ def write_record(args, name, path, results):
 
 
 def write_samples(folder, scenes, outputs, before, after, sr):
-    """NAME-dry.wav (what a model should give), NAME-before.wav and NAME-after.wav at the same volume, and samples.json with the scores of each."""
+    """SCENE-target.wav (what a model should give), SCENE-dry.wav (the sound as recorded) and SCENE-MODEL.wav at the same
+    volume, and samples.json with the scores of each. MODEL is the folder's name."""
     folder.mkdir(parents=True, exist_ok=True)
     scores, clearest = {}, {}
     for i, (kind, level, _, voice, event) in enumerate(scenes):  # with a distinct sound, the scene where it is loudest
@@ -255,12 +256,12 @@ def write_samples(folder, scenes, outputs, before, after, sr):
         name = f"{kind.replace('+', '-')}-{level}dB"
         if (kind, level) not in SAMPLES or name in scores or clearest.get((kind, level), (0, i))[1] != i:
             continue
-        dry = voice + event
-        gain = 0.9 / max(abs(wav).max() for wav in (dry, heard[:, 0], out))
-        for when, wav in (("dry", dry), ("before", heard[:, 0]), ("after", out)):
+        target = voice + event
+        gain = 0.9 / max(abs(wav).max() for wav in (target, heard[:, 0], out))
+        for when, wav in (("target", target), ("dry", heard[:, 0]), (folder.name, out)):
             soundfile.write(folder / f"{name}-{when}.wav", wav * gain, sr)
         scores[name] = {when: {m: round(row[m], 4) for m in SHOWN if np.isfinite(row[m])}
-                        for when, row in (("before", b), ("after", a))}
+                        for when, row in (("dry", b), (folder.name, a))}
     (folder / "samples.json").write_text(json.dumps(scores, indent=1))
 
 
