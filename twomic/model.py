@@ -162,6 +162,8 @@ def describe(cfg):
         one += f"; plus a second output {ms:g} ms later, {own['late_channels']} channels"
         if own["late_taps"]:
             one += f", mixed from the last {own['late_taps']} frames' {own['late_bins']} lowest bins"
+    if own["hum_filter"]:
+        one = f"behind the hum filter, {one}"
     if len(own["mics"]) == 1:
         return f"one microphone: {one}"
     places = [cfg["scene"]["places"][m] for m in own["mics"]]
@@ -172,8 +174,8 @@ def describe(cfg):
 def save_checkpoint(model, cfg, path, **info):
     """As the project's, plus the microphones and the scenes the model was trained for."""
     config = {s: cfg[s] for s in MODEL_SECTIONS + ("scene",)} | {
-        "twomic": {k: cfg["twomic"][k] for k in ("mics", "bands", "direction_bands", "target", "loop", "late_channels", "late_frames", "late_taps",
-                                                "late_bins")},
+        "twomic": {k: cfg["twomic"][k] for k in ("mics", "bands", "direction_bands", "target", "loop", "hum_filter",
+                                                 "late_channels", "late_frames", "late_taps", "late_bins")},
         "data": {"sample_rate": cfg["data"]["sample_rate"]}}
     mono.write_checkpoint({"config": config, "state_dict": model.state_dict(), "info": info}, path)
 

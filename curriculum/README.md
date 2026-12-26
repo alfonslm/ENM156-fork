@@ -10,6 +10,9 @@ a 10.7 mm triangle) in stages, each from the model of the one before:
 | `3_steady` | recorded, and as many made-up ones, in rooms | and recordings that are mostly noise |
 | `4_all` | the same | all noise, and in half the scenes a distinct sound to keep |
 | `5_leftovers` | the same | the same, and a third more like what stage 4's model leaves behind, per frequency band (`leftovers.py`) |
+| `6_distinct` | the same | those of `4_all`, with distinct sounds louder and in 8 of 10 scenes |
+| `7_hums` | the same | the same, and more hums |
+| `8_gate` | the same | the same, with distinct sounds down to 15 dB below the voice. Where the voice is 8 dB louder they leave the target (`scene.voice_gate`, a first value that may change). In 1 of 5 recordings nobody talks, and a distinct sound is above the noise there. Bringing out a sound's body (`twomic/body.py`) comes after the model: as part of the target (`scene.body_ratio`) it made the model turn distinct sounds down 2 to 4 dB more |
 
 In one of 20 recordings of stage 4 nobody talks, and the target is silence (or the
 distinct sound alone). Of a distinct sound, such as a falling kettle, the splash
@@ -28,11 +31,15 @@ dog, ...) in 93 % of all pairs. The middle values are 1.00 for a vacuum cleaner,
 an engine, 0.18 for a knock, 0.05 for breaking glass and 0.00 for opening a can.
 
 - At most 0.3: a distinct sound. It is part of the target, so the model learns to keep it.
+- Crying babies, sirens, alarms, car horns and church bells are kept at any score, unless the split
+  leaves almost nothing of them.
 - Everything else is noise and is turned down, traffic included. What can't be
   told apart from noise is the wearer's to bring back, with the wet/dry mixer.
 - Other people talking is noise at any score.
 
-It measures steadiness only: a constant horn or siren counts as noise.
+It measures steadiness only. A kind such as a dog has recordings on both sides of 0.3, so
+the training would have to keep one bark and remove the next. Recordings up to 0.8 of a kind that
+also has distinct sounds are therefore left out of the training's noise, but not of the test's.
 
 ## Running
 
@@ -40,6 +47,7 @@ It measures steadiness only: a constant horn or siren counts as noise.
 .venv/bin/pip install "piper-tts>=1.9" kokoro-onnx
 .venv/bin/python -m curriculum.run data/from_easy runs/from_easy --name triangle
 .venv/bin/python curriculum/tests/test_curriculum.py      # no dataset
+.venv/bin/python curriculum/tests/test_loudness.py        # no dataset
 ```
 
 Or [`train_on_colab.ipynb` in Colab](https://colab.research.google.com/github/alfonslm/ENM156-fork/blob/main/curriculum/train_on_colab.ipynb).
@@ -61,6 +69,15 @@ of the older models at once, so both are scored on the same scenes.
 Any one-ear model can be scored: `python -m curriculum.score SOUNDS --model NAME=model.pt --records records/`.
 The table shows clarity, SNR and SI-SDR before and after the model. `--samples samples/`
 also saves a few scenes as separate `-dry.wav`, `-before.wav` and `-after.wav` files.
+
+Each record also gives the hours of recordings behind the model (`training_hours`): `real` is all of them, `counted`
+is the newest stage's plus 80 % of all earlier ones', because those mostly make it learn faster, or
+45 % of those from before the target changed (stage 8's gate, `target` in `stages.toml`). Rounds over the same
+recordings aren't counted again.
+
+How loud a clip sounds is a separate report: `python -m curriculum.loudness before.wav after.wav` prints the plain dB,
+LUFS and a speech-tilted LUFS side by side. The tilt is ours, not a standard; the file explains it. None of the three is
+used in training.
 
 ## A second output 4 ms later, against rumble
 

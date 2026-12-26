@@ -27,6 +27,7 @@ from denoiser.features import analysis, synthesis
 from denoiser.model import LrSchedule, clip_gradients, describe_grad_norms, make_optimizer
 from denoiser.pipeline import loss_fn, target_frames
 
+from .hum import VERSION, filter_scenes
 from .inputs import add_late, features, low_past, run_model, sum_loss
 from .model import CheckpointSaver, describe, load_checkpoint, make_model, with_late
 from .resume import Progress
@@ -55,6 +56,16 @@ def load_scenes(cfg, split, max_scenes, only_used=False):
                              f"twomic.mics is {wanted}")
         scenes.append((noisy[:, wanted] if only_used else noisy, clean))
     return scenes
+
+
+def load_training_scenes(cfg, split):
+    """load_scenes() as the model hears them: through the hum filter with twomic.hum_filter."""
+    scenes = load_scenes(cfg, split, cfg["train"][f"max_{split}"], only_used=True)
+    if not cfg["twomic"]["hum_filter"]:
+        return scenes
+    mics = "".join(map(str, cfg["twomic"]["mics"]))
+    return filter_scenes(scenes, cfg["data"]["sample_rate"], resolve_path(cfg["twomic"]["scenes_dir"])
+                         / f"hum{VERSION}-{split}-{len(scenes)}-mics{mics}.npy")
 
 
 def as_float(wav):
@@ -95,10 +106,13 @@ def swap_in_clean(noisy, clean, share):
     return torch.where(swap[:, None, None], clean[:, None], noisy)
 
 
-def soft_snr(est, target, goal):
+def soft_snr(est, target, goal, heard=None, silence=0):
     """dB of the target over what differs from it, per clip; never above goal,
-    so clips that are nearly right don't outweigh the others."""
+    so clips that are nearly right don't outweigh the others. heard, silence:
+    a target `silence` dB below the sound heard, or fainter, counts as about that loud."""
     power = target.pow(2).sum(-1) + 1e-8
+    if silence:
+        power = power + 10 ** (-silence / 10) * heard.pow(2).sum(-1)
     return 10 * torch.log10(power / ((est - target).pow(2).sum(-1) + 10 ** (-goal / 10) * power))
 
 
@@ -153,6 +167,13 @@ def even_out(model, scenes, cfg, device):
     power, ways = torch.linalg.eigh(rows.T @ rows / len(rows))
     even = ways * (power.clamp(min=0) + 1e-4 * power[-1]) ** -0.5
     model.evened.copy_(even.T * power.mean() ** 0.5)
+
+
+@torch.no_grad()
+def blend(model, fresh, share):
+    """model's weights become share of its own and the rest of fresh's."""
+    for own, new in zip(model.parameters(), fresh.parameters(), strict=True):
+        own.lerp_(new, 1 - share)
 
 
 class WrongWords:
@@ -214,7 +235,7 @@ class Loss:
             terms["estoi"] = -self.estoi(est, target).mean()
             total = total + own["clarity_weight"] * (1 - terms["estoi"]) / own["clarity_scale"]
         if own["snr_weight"]:
-            terms["snr"] = soft_snr(est, target, own["snr_goal"]).mean()
+            terms["snr"] = soft_snr(est, target, own["snr_goal"], noisy[:, 0], own["snr_silence"]).mean()
             total = total + own["snr_weight"] * (own["snr_goal"] - terms["snr"]) / own["snr_scale"]
         if own["speech_weight"] or own["pause_weight"]:
             scores = speech_and_pauses(est, target, round(own["speech_frame"] * self.cfg["data"]["sample_rate"]),
@@ -261,7 +282,16 @@ def train(cfg):
     print(f"Using device: {describe_device(device)}")
     if tr["init_from"]:
         asked = {k: v for k, v in cfg["twomic"].items() if k in ("late_channels", "late_frames", "late_taps", "late_bins")}
+        bound, hum_filter = cfg["model"]["mask_bound"], cfg["twomic"]["hum_filter"]
+        share = cfg["twomic"]["init_share"]
         model, cfg = load_checkpoint(resolve_path(tr["init_from"]), cfg, device)
+        cfg["twomic"]["hum_filter"] |= hum_filter  # a checkpoint from before the filter says no
+        if bound != cfg["model"]["mask_bound"]:  # has no weights, so the model can go on with another one
+            print(f"model.mask_bound: {cfg['model']['mask_bound']} until now, {bound} from here on")
+            cfg["model"]["mask_bound"] = bound
+        if share < 1:
+            print(f"Starting from {share:.0%} of {tr['init_from']} and {1 - share:.0%} of fresh weights")
+            blend(model, make_model(cfg).to(device), share)
         if asked["late_channels"] and not cfg["twomic"]["late_channels"]:
             cfg["twomic"].update(asked)
             model, fresh = with_late(model, cfg).to(device), True
@@ -269,7 +299,7 @@ def train(cfg):
         model = make_model(cfg).to(device)
     print_config(cfg, ("twomic", "target", "scene", "stft", "model", "tcn", "train", "pesq"))
     print(describe(cfg))
-    scenes, val = (with_target(load_scenes(cfg, split, tr[f"max_{split}"], only_used=True), cfg) for split in ("train", "val"))
+    scenes, val = (with_target(load_training_scenes(cfg, split), cfg) for split in ("train", "val"))
     release_freed_memory()
     crop, size = round(cfg["pesq"]["crop_seconds"] * cfg["data"]["sample_rate"]), cfg["pesq"]["batch_size"]
     scenes = [s for s in scenes if s[0].shape[1] >= crop]

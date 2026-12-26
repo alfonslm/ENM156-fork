@@ -35,10 +35,13 @@ REPO = HERE.parent
 TRIANGLE = "[0, [9.27, 5.35, 0], [9.27, -5.35, 0]]"  # 10.7 mm sides, upright along the head, the first one in front
 VOICES = ("1_white/speech", "test/speech_fresh")
 SAVE_EVERY = 180  # s
+EARLIER, OLD_TARGET = 0.8, 0.45  # what an hour of a stage before the newest counts, when training hours are compared: with
+# the newest one's kind of target (`target` in stages.toml), and with another
 
 
 def command(module, *args):
-    env = os.environ | {"PYTHONPATH": str(REPO / "src"), "PYTHONUNBUFFERED": "1"}
+    env = os.environ | {"PYTHONPATH": str(REPO / "src"), "PYTHONUNBUFFERED": "1",
+                        "OPENBLAS_NUM_THREADS": "1"}  # the hum filter's many tiny steps are up to 300 times slower with more
     return subprocess.Popen([sys.executable, "-m", module, *map(str, args)], cwd=REPO, env=env)
 
 
@@ -75,7 +78,8 @@ def make_sounds(work, results):
         if (sounds / "split.txt").exists() and (sounds / "split.txt").read_text() == VERSION:
             return sounds
         print("The split of distinct sounds has changed: cutting them anew", flush=True)
-        shutil.rmtree(work / "scenes" / "4_all", ignore_errors=True)
+        for name in ("4_all", "6_distinct", "7_hums", "8_gate"):
+            shutil.rmtree(work / "scenes" / name, ignore_errors=True)
     saved = set()
     for path in sorted(kept.glob("*.tar")):
         with tarfile.open(path) as tar:
@@ -100,10 +104,20 @@ def scene_maker(work, sounds, name, stage, places):
     if (folder / "done").exists():
         return None
     shutil.rmtree(folder, ignore_errors=True)
-    events = ("--events", sounds / name / "events") if (sounds / name / "events").exists() else ()
+    like = stage.get("sounds", name)
+    events = ("--events", sounds / like / "events") if (sounds / like / "events").exists() else ()
     return command("twomic.make_scenes", folder, "train", "--count", stage["scenes"], "--val-count", 100,
-                   "--speech", sounds / name / "speech", "--noise", sounds / name / "noise", *events,
+                   "--speech", sounds / like / "speech", "--noise", sounds / like / "noise", *events,
                    *sets([f"scene.places={places}", *stage["recordings"]]))
+
+
+def hours(stages):
+    """(real, counted) hours of recordings a model was trained on. stages: those of stages.toml it went through, the
+    newest last. In the second, those before it count less, since they mostly make it learn faster."""
+    seconds = tomllib.loads((REPO / "twomic" / "settings.toml").read_text())["scene"]["seconds"]
+    *earlier, newest = [(stage["scenes"] * seconds / 3600, stage.get("target", 1)) for stage in stages]
+    return (newest[0] + sum(h for h, _ in earlier),
+            newest[0] + sum(h * (EARLIER if target == newest[1] else OLD_TARGET) for h, target in earlier))
 
 
 def direct(stages):
@@ -164,11 +178,14 @@ def main():
             finish(command("twomic.train", *sets([
                 f"twomic.scenes_dir={work / 'scenes' / name}", f"twomic.output_dir={out / name}", f"twomic.mics={mics}",
                 f"scene.places={places}", "twomic.resume=true", f"train.init_from={before}",
-                f"train.epochs={stage['epochs']}", f"train.seed={args.seed}", *plan["model"]["settings"], *args.set])))
+                f"train.epochs={stage['epochs']}", f"train.seed={args.seed}", *plan["model"]["settings"], *stage.get("training", ()),
+                *args.set])))
+        so_far = list(stages)[:list(stages).index(name) + 1]
+        trained = [f"{h:.2f}" for h in hours([stages[s] for s in so_far])]
         if not (out / "records" / f"{args.name}_{name}.json").exists():
             finish(command("curriculum.score", sounds, "--model", f"{args.name}_{name}={model}", "--records", out / "records",
                            "--samples", out / "samples",
-                           "--count", args.test_scenes))
+                           "--count", args.test_scenes, "--hours", *trained))
         before = model
     for name in plan["stage"].keys() - ready.keys():
         print(f"\n{name} is on hold (curriculum/stages.toml). Run this again once it isn't.")
