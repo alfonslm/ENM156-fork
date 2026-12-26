@@ -78,7 +78,7 @@ def make_sounds(work, results):
         if (sounds / "split.txt").exists() and (sounds / "split.txt").read_text() == VERSION:
             return sounds
         print("The split of distinct sounds has changed: cutting them anew", flush=True)
-        for name in ("4_all", "6_distinct", "7_hums", "8_gate", "9_louder"):
+        for name in ("4_all", "6_distinct", "7_hums", "8_gate", "9_louder", "10_snapshot"):
             shutil.rmtree(work / "scenes" / name, ignore_errors=True)
     saved = set()
     for path in sorted(kept.glob("*.tar")):

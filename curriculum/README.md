@@ -14,6 +14,7 @@ a 10.7 mm triangle) in stages, each from the model of the one before:
 | `7_hums` | the same | the same, and more hums |
 | `8_gate` | the same | the same, with distinct sounds down to 15 dB below the voice. Where the voice is 8 dB louder they leave the target (`scene.voice_gate`, a first value that may change). In 1 of 5 recordings nobody talks, and a distinct sound is above the noise there. Bringing out a sound's body (`twomic/body.py`) comes after the model: as part of the target (`scene.body_ratio`) it made the model turn distinct sounds down 2 to 4 dB more |
 | `9_louder` | the same, drawn anew | those of `7_hums`, and a third more like what stage 8's model leaves behind. Distinct sounds are mostly louder, because stage 8 turns them down too much |
+| `10_snapshot` | the same, drawn anew | those of `7_hums` and stage 9's distinct sounds, half as many recordings again and smaller steps, to settle the model |
 
 In one of 20 recordings of stage 4 nobody talks, and the target is silence (or the
 distinct sound alone). Of a distinct sound, such as a falling kettle, the splash

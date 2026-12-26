@@ -68,3 +68,13 @@ scenes = 4000
 epochs = 10
 recordings = ["scene.snr=[-8,20]", "scene.noise_only_share=0.2", "scene.event_level=[-5,20]", "scene.event_level_alone=[5,30]", "scene.event_share=0.8", "scene.voice_gate=8"]
 training = ["twomic.hum_filter=true", "model.mask_bound=1.5", "twomic.snr_silence=20"]
+
+[stage.10_snapshot] # the same target and kinds of recordings once more, half as many again and drawn anew, with smaller steps:
+# meant to settle the model before anything bigger changes. Without stage 9's extra noise, which showed no clear gain
+sounds = "7_hums"
+seed = 10
+target = 2
+scenes = 6000
+epochs = 10
+recordings = ["scene.snr=[-8,20]", "scene.noise_only_share=0.2", "scene.event_level=[-5,20]", "scene.event_level_alone=[5,30]", "scene.event_share=0.8", "scene.voice_gate=8"]
+training = ["twomic.hum_filter=true", "model.mask_bound=1.5", "twomic.snr_silence=20", "train.lr=5e-4"]
