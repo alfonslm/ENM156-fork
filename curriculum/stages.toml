@@ -1,7 +1,8 @@
 # The stages curriculum/run.py trains, from easy to hard. scenes: recordings of 4 s to make; epochs: rounds over
 # them; recordings: settings of twomic/make_scenes.py; training: more settings of twomic/train.py. Their speech and
 # noise are the folders of get_sounds.py with the same name, or the one in `sounds`. target: raise it by one when what a
-# model should give changes; hours of training with an older one count less in the records (1 if not given)
+# model should give changes; hours of training with an older one count less in the records (1 if not given).
+# seed: with another one, new voices, rooms and places are drawn for the same sounds (0 if not given)
 
 [model]
 # The goal is at most 8 ms of delay in total. A frame delays the sound by its own length, and computing it comes on
@@ -29,7 +30,7 @@ epochs = 10
 recordings = ["scene.snr=[-8,20]", "scene.noise_only_share=0.05"] # noise alone must become silence
 
 [stage.5_leftovers]
-leftovers = true # stage 4's sounds, and a third more noise like what stage 4's model leaves behind (leftovers.py)
+leftovers = "4_all" # its sounds, and a third more noise like what stage 4's model leaves behind (leftovers.py)
 scenes = 4000
 epochs = 10
 recordings = ["scene.snr=[-8,20]", "scene.noise_only_share=0.05"]
@@ -57,3 +58,13 @@ scenes = 4000
 epochs = 10
 recordings = ["scene.snr=[-8,20]", "scene.noise_only_share=0.2", "scene.event_level=[-15,15]", "scene.event_level_alone=[5,25]", "scene.event_share=0.8", "scene.voice_gate=8"]
 training = ["twomic.hum_filter=true", "model.mask_bound=1.5", "twomic.snr_silence=20"] # the second lets the model turn sound up
+
+[stage.9_louder] # stage 8's target, with more of what it is still bad at: noise like what its model leaves behind, per frequency
+# band, and distinct sounds that are mostly louder, since it turns them down too much. New voices, rooms and places
+leftovers = "7_hums"
+seed = 9
+target = 2
+scenes = 4000
+epochs = 10
+recordings = ["scene.snr=[-8,20]", "scene.noise_only_share=0.2", "scene.event_level=[-5,20]", "scene.event_level_alone=[5,30]", "scene.event_share=0.8", "scene.voice_gate=8"]
+training = ["twomic.hum_filter=true", "model.mask_bound=1.5", "twomic.snr_silence=20"]

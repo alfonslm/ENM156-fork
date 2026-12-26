@@ -78,7 +78,7 @@ def make_sounds(work, results):
         if (sounds / "split.txt").exists() and (sounds / "split.txt").read_text() == VERSION:
             return sounds
         print("The split of distinct sounds has changed: cutting them anew", flush=True)
-        for name in ("4_all", "6_distinct", "7_hums", "8_gate"):
+        for name in ("4_all", "6_distinct", "7_hums", "8_gate", "9_louder"):
             shutil.rmtree(work / "scenes" / name, ignore_errors=True)
     saved = set()
     for path in sorted(kept.glob("*.tar")):
@@ -107,6 +107,7 @@ def scene_maker(work, sounds, name, stage, places):
     like = stage.get("sounds", name)
     events = ("--events", sounds / like / "events") if (sounds / like / "events").exists() else ()
     return command("twomic.make_scenes", folder, "train", "--count", stage["scenes"], "--val-count", 100,
+                   "--seed", stage.get("seed", 0),
                    "--speech", sounds / like / "speech", "--noise", sounds / like / "noise", *events,
                    *sets([f"scene.places={places}", *stage["recordings"]]))
 
@@ -169,7 +170,7 @@ def main():
                     continue  # its sounds depend on the model trained now
                 if soon not in making:
                     if stages[soon].get("leftovers") and not (work / "scenes" / soon / "done").exists():
-                        finish(command("curriculum.leftovers", sounds, before, soon))
+                        finish(command("curriculum.leftovers", sounds, before, soon, "--like", stages[soon]["leftovers"]))
                     making[soon] = scene_maker(work, sounds, soon, stages[soon], places)
             if making[name]:
                 finish(making[name])
