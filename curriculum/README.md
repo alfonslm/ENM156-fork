@@ -81,6 +81,56 @@ How loud a clip sounds is a separate report: `python -m curriculum.loudness befo
 LUFS and a speech-tilted LUFS side by side. The tilt is ours, not a standard; the file explains it. None of the three is
 used in training.
 
+## A second output 4 ms later, against rumble
+
+`twomic.late_channels=256` adds a second network that hears the same sound; its output plays
+`late_frames` hops (4 ms each) after the 8 ms one and is added to it. All numbers: one microphone, 8 ms
+frames, 60 scenes at -3 dB, one training run each.
+
+**As a mask on the frame it was made from** it gave nothing (0.2 to 0.4 dB below 600 Hz, for twice the
+network), and stayed silent when rewarded for low sound: 8 ms is too short to continue a slow tone.
+
+**As a make-up output** it helps at the very bottom. With `late_only=true` the trained 8 ms model is locked, so
+muting the late output gives exactly that model. With `late_taps=10` the late output is mixed from the last
+40 ms below 500 Hz. `late_reward=1` pays it for the sum's SNR below 200 Hz. Gain over the locked model:
+
+| | after 10 rounds with the reward | after 10 more without | 20 rounds, never rewarded | as the second, but no extra delay |
+|---|---|---|---|---|
+| noise removed 30-80 Hz: brown | 2.0 dB | 1.2 dB | 1.2 dB | 3.3 dB |
+| 50 Hz hums | 2.9 dB | 2.0 dB | 2.5 dB | 5.2 dB |
+| real noises (not trained on) | 1.2 dB | 0.3 dB | 0.4 dB | 2.5 dB |
+| below 600 Hz: brown | 0.1 dB | 0.2 dB | 0.1 dB | 1.2 dB |
+| real noises | -0.1 dB | -0.1 dB | -0.1 dB | 0.3 dB |
+| clarity: brown | +0.007 | +0.015 | +0.016 | +0.030 |
+| real noises | +0.001 | +0.005 | +0.006 | +0.011 |
+
+So the reward helps only while it is on, and the 4 ms cost more than half of the gain: the past frames are what
+helps. Training the 8 ms model alone for as long changed clarity by -0.015 to +0.002.
+
+**0.1 s instead of 40 ms of past sound** (`late_taps=25`, same two passes) helps hums and costs a little elsewhere, perhaps
+for want of training, since it has more weights:
+
+| | 8 ms alone | 40 ms, 4 ms late | 0.1 s, 4 ms late | 40 ms, no delay | 0.1 s, no delay |
+|---|---|---|---|---|---|
+| 50 Hz hums: removed 30-80 Hz | 15.8 dB | 17.8 dB | 18.6 dB | 21.0 dB | 22.1 dB |
+| clarity | 0.675 | 0.672 | 0.676 | 0.670 | 0.678 |
+| brown: removed below 600 Hz | 10.6 dB | 10.8 dB | 10.6 dB | 11.8 dB | 11.4 dB |
+| clarity | 0.659 | 0.674 | 0.668 | 0.688 | 0.681 |
+| real noises: clarity | 0.453 | 0.459 | 0.456 | 0.464 | 0.463 |
+
+**On the three-mic model it isn't worth it.** Stage 7 locked, its hum filter on, 0.1 s of past sound, no extra delay, 2,000 recordings,
+5 rounds with the reward and 5 without, one run, 40 scenes at -3 dB with echoes, change against stage 7 alone:
+
+| | removed 30-80 Hz | removed below 600 Hz | clarity |
+|---|---|---|---|
+| 50 Hz hums | +4.4 dB | +0.3 dB | +0.006 |
+| brown noise | +1.5 dB | -0.7 dB | -0.001 |
+| real noises | +1.2 dB | -0.3 dB | -0.001 |
+
+At 100-200 Hz it removes 0.7 (real noises) to 1.6 dB (brown noise) less than stage 7 alone. The past frames it mixes are the first microphone's only.
+
+`rumble.py` makes this comparison, `late_level.py` measures how loud the late output is.
+
 ## Goals
 
 | | Goal | Measured by |

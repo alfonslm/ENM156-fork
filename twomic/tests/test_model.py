@@ -18,11 +18,13 @@ import torch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[2] / part) for part in ("", "src")]
 from denoiser import model as mono_model, pipeline  # noqa: E402
-from twomic.inputs import enhance, features, frame_by_frame, n_inputs, own_frames, passes  # noqa: E402
-from twomic.model import CheckpointSaver, band_matrix, load_checkpoint, make_model, save_checkpoint  # noqa: E402
+from denoiser.features import synthesis  # noqa: E402
+from twomic.inputs import add_late, enhance, features, frame_by_frame, late_size, mixed, n_inputs, own_frames, passes  # noqa: E402
+from twomic.model import CheckpointSaver, band_matrix, load_checkpoint, make_model, save_checkpoint, with_late  # noqa: E402
 from twomic.settings import load_settings  # noqa: E402
 from twomic.target import band_split, processed  # noqa: E402
-from twomic.train import Loss, WrongWords, batch_of, blend, soft_snr, speech_and_pauses, swap_in_clean, with_target  # noqa: E402
+from twomic.train import (Loss, WrongWords, batch_of, blend, even_out, late_role, soft_snr, speech_and_pauses,  # noqa: E402
+                          swap_in_clean, with_target)
 
 SMALL = ["stft.n_fft=128", "stft.hop=32", "stft.long_factor=10", "tcn.channels=8", "tcn.dilations=[1, 2, 4]", "model.hidden=[16]"]
 CASES = [["model.type=mlp", "model.output=magnitude"], ["model.type=mlp", "model.output=mask", "stft.long_factor=0"],
@@ -31,6 +33,9 @@ MERGED = [CASES[0] + ["twomic.bands=8", "twomic.direction_bands=4"],
           CASES[3] + ["twomic.bands=16", "twomic.direction_bands=8"],
           CASES[2] + ["twomic.bands=8", "twomic.mics=[0]"], CASES[3] + ["twomic.bands=8", "twomic.mics=[0, 1, 2]"]]
 LOOP = [CASES[3] + ["twomic.loop=true"], CASES[1] + ["twomic.loop=true", "twomic.mics=[0]"]]
+LATE = [CASES[3] + ["stft.long_factor=0", "twomic.late_channels=12", "twomic.late_frames=1"],
+        CASES[3] + ["twomic.mics=[0]", "twomic.late_channels=12", "twomic.late_frames=0"],
+        CASES[3] + ["twomic.mics=[0]", "twomic.late_channels=12", "twomic.late_taps=3", "twomic.late_bins=4"]]
 THREE = [CASES[0] + ["twomic.mics=[0, 1, 2]"], CASES[3] + ["twomic.mics=[0, 1, 2]"]]
 
 
@@ -227,7 +232,7 @@ def target_is_a_mastered_voice():
 
 def later_sound_changes_nothing():
     ok = True
-    for case in CASES + MERGED + LOOP:
+    for case in CASES + MERGED + LOOP + LATE:
         cfg = settings(case)
         model, mics = make_model(cfg).eval(), len(cfg["twomic"]["mics"])
         a, b = audio(mics=mics), audio(mics=mics)
@@ -259,10 +264,70 @@ def the_loop_hears_its_own_last_frame():
     return ok
 
 
+def the_late_output_plays_later():
+    """With the same weights the first output is the same, and the second one is
+    the same sound late_frames hops later; and what is judged is their sum."""
+    played = {}
+    for shift in (0, 1):
+        cfg = settings(LATE[0] + [f"twomic.late_frames={shift}"])
+        torch.manual_seed(1)
+        model, wavs = make_model(cfg).eval(), audio()
+        spec, x = features(wavs, cfg)
+        with torch.no_grad():
+            played[shift] = [synthesis(part, cfg["stft"], 6000) for part in add_late(model(x), x, spec, cfg)]
+            total = enhance(model, wavs, cfg)
+    (first, at_once), (same, late) = played[0], played[1]
+    return (torch.equal(first, same) and late.abs().max() > 1e-4 and torch.allclose(late[64:], at_once[:-64], atol=1e-6)
+            and torch.allclose(total, same + late, atol=1e-6))
+
+
+def late_taps_continue_a_tone():
+    """A fixed mix of past frames is enough to play a 50 Hz tone on time, 4 ms after it was heard."""
+    cfg = settings(LATE[2] + ["twomic.late_taps=6", "stft.long_factor=0"])
+    n = 8  # late_bins' real and imaginary parts
+    tone = 0.1 * torch.sin(2 * np.pi * 50 * torch.arange(16000) / 16000)
+    spec = pipeline.features(tone, cfg)[0]
+    heard, size = torch.nn.functional.pad(spec, (1, 0))[:, :-1], late_size(cfg)
+    past = torch.stack([mixed(unit.expand(spec.shape[-1], -1), heard, 0 * heard, cfg)[0].real for unit in torch.eye(size)[:size // n]], 1)
+    want = torch.stack([part for z in spec[:4] for part in (z.real, z.imag)], 1)
+    fit = torch.linalg.lstsq(past.double()[20:-9], want.double()[20:-9], driver="gelsd").solution
+    left = want.double()[20:-9] - past.double()[20:-9] @ fit
+    return left.pow(2).sum() < 1e-4 * want[20:-9].pow(2).sum()
+
+
+def the_late_output_is_paid_for_low_sound():
+    """Cancelling the low noise the first output leaves pays, and only the late network gets anything for it."""
+    t = torch.arange(32000) / 16000
+    tone = lambda hz: 0.1 * torch.sin(2 * np.pi * hz * t)[None]
+    voice_, hum = tone(150), tone(50)
+    good, silent, high = (late_role(x, voice_ + hum, voice_, 200.0, 16000, 30.0) for x in (-hum, 0 * hum, tone(3000)))
+    grads = []
+    for reward in (0, 1):
+        cfg = settings(LATE[1] + [f"twomic.late_reward={reward}", "twomic.late_frames=1", "twomic.clarity_weight=0"])
+        torch.manual_seed(1)
+        model, wavs = make_model(cfg), audio(16000, mics=1)[None]
+        Loss(cfg, "cpu")(model, wavs, wavs[:, 0] * 0.5)[0].backward()
+        grads.append([net.out.weight.grad for net in (model.first, model.late)])
+    return (good > silent + 15 and abs(silent - high) < 0.1 and torch.allclose(grads[0][0], grads[1][0], atol=1e-6)
+            and (grads[0][1] - grads[1][1]).abs().max() > 1e-4)
+
+
+def a_late_output_is_added_to_a_trained_model():
+    """The sum starts out as the trained model's sound, also after evening out the past frames."""
+    cfg = settings(CASES[3] + ["twomic.mics=[0]", "stft.long_factor=0"])
+    one, wavs = make_model(cfg).eval(), audio(mics=1)
+    cfg["twomic"].update(late_channels=12, late_frames=1, late_taps=3, late_bins=4)
+    two = with_late(one, cfg).eval()
+    even_out(two, [(np.round(wavs.numpy() * 32767).astype(np.int16), None, None)], cfg, "cpu")
+    with torch.no_grad():
+        same = torch.allclose(enhance(two, wavs, cfg), enhance(one, wavs, settings(CASES[3] + ["twomic.mics=[0]", "stft.long_factor=0"])), atol=1e-6)
+    return same and not torch.equal(two.evened, torch.eye(len(two.evened)))
+
+
 def checkpoints_come_back():
     ok = True
     with tempfile.TemporaryDirectory() as tmp:
-        for case in CASES + MERGED + LOOP:
+        for case in CASES + MERGED + LOOP + LATE:
             cfg = settings(case + ["scene.places=[0, 0.01, 0.02]"])
             model = make_model(cfg).eval()
             save_checkpoint(model, cfg, Path(tmp) / "m.pt")
@@ -348,6 +413,11 @@ CHECKS = {
     "refused: loop with bands": lambda: refused(["twomic.loop=true", "twomic.bands=8"], "twomic.loop"),
     "refused: bands without the level input": lambda: refused(
         MERGED[1] + ["model.mag_input=false"], "model.mag_input"),
+    "a second output plays later, and the sum is judged": the_late_output_plays_later,
+    "a late output of several frames can continue a tone": late_taps_continue_a_tone,
+    "the late output is rewarded for low sound only": the_late_output_is_paid_for_low_sound,
+    "a late output is added to a trained model": a_late_output_is_added_to_a_trained_model,
+    "refused: a second output without a complex mask": lambda: refused(CASES[2] + ["twomic.late_channels=8"], "late_channels"),
     "refused: first microphone left out": lambda: refused(["twomic.mics=[1, 2]"], "twomic.mics"),
 }
 

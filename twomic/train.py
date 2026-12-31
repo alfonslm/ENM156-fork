@@ -23,13 +23,13 @@ from torch.nn.functional import ctc_loss
 from denoiser.config import (add_config_args, describe_device, get_device, log_output, print_config,
                              resolve_path)
 from denoiser.data import load_pairs, release_freed_memory
-from denoiser.features import analysis
+from denoiser.features import analysis, synthesis
 from denoiser.model import LrSchedule, clip_gradients, describe_grad_norms, make_optimizer
 from denoiser.pipeline import loss_fn, target_frames
 
 from .hum import VERSION, filter_scenes
-from .inputs import run_model
-from .model import CheckpointSaver, describe, load_checkpoint, make_model
+from .inputs import add_late, features, low_past, run_model, sum_loss
+from .model import CheckpointSaver, describe, load_checkpoint, make_model, with_late
 from .resume import Progress
 from .settings import load_settings
 from .target import training_target
@@ -139,6 +139,36 @@ def speech_and_pauses(est, target, n, speech_range, goal):
     return tuple((db * part).sum() / part.sum().clamp(min=1) for part in (speech, pause))
 
 
+def below(wav, edge, sr):
+    """The part of a sound below `edge` Hz, fading out over the half octave above it, without a shift in time."""
+    n = 2 * wav.shape[-1]  # twice as long, so its end doesn't reach its start
+    octaves = torch.log2(torch.fft.rfftfreq(n, 1 / sr, device=wav.device).clamp(min=1) / edge)
+    return torch.fft.irfft(torch.fft.rfft(wav, n) * (1 - 2 * octaves).clamp(0, 1), n)[..., :wav.shape[-1]]
+
+
+def late_role(late, first, target, edge, sr, goal):
+    """What twomic.late_reward pays the late output for, in dB: the SNR of the
+    sum below `edge`. The first output is taken as it is and gets nothing for it."""
+    return soft_snr(below(first.detach() + late, edge, sr), below(target, edge, sr), goal).mean()
+
+
+def even_out(model, scenes, cfg, device):
+    """Sets how the late network's weights apply to the past frames (TwoOutputs.evened).
+    Neighbouring frames of low sound are nearly equal, so cancelling it takes large
+    weights of opposite signs, which training hardly finds. Here the weights apply to
+    combinations of the frames that are unrelated and equally strong in `scenes`."""
+    rows = []
+    with torch.no_grad():
+        for noisy, _, _ in scenes[:200]:
+            spec, x = features(torch.from_numpy(as_float(noisy))[None].to(device), cfg)
+            first, _ = add_late(model(x), x, spec, cfg)
+            rows.append(low_past(spec, first, cfg)[0, ::7])
+    rows = torch.cat(rows).double()
+    power, ways = torch.linalg.eigh(rows.T @ rows / len(rows))
+    even = ways * (power.clamp(min=0) + 1e-4 * power[-1]) ** -0.5
+    model.evened.copy_(even.T * power.mean() ** 0.5)
+
+
 @torch.no_grad()
 def blend(model, fresh, share):
     """model's weights become share of its own and the rest of fresh's."""
@@ -180,6 +210,8 @@ class Loss:
         if not any(self.own[f"{term}_weight"] for term in ("clarity", "frame", "snr", "speech", "pause", "words")):
             raise SystemExit("twomic.clarity_weight, frame_weight, snr_weight, speech_weight, pause_weight and "
                              "words_weight are all 0: nothing to train on")
+        if self.own["late_reward"] and not self.own["late_channels"]:
+            raise SystemExit("twomic.late_reward needs a late output (twomic.late_channels)")
         if self.own["clarity_weight"]:
             from torch_stoi import NegSTOILoss
             self.estoi = NegSTOILoss(sample_rate=cfg["data"]["sample_rate"], extended=True).to(device)
@@ -187,9 +219,17 @@ class Loss:
             self.words = WrongWords(make_recognizer(cfg["data"]["sample_rate"]).to(device))
 
     def __call__(self, model, noisy, target):
-        est, pred, x = run_model(model, noisy, self.cfg)
-        stft, own = self.cfg["stft"], self.own
-        terms = {"frames": loss_fn(pred, x, target_frames(analysis(target, stft["n_fft"], stft), self.cfg), self.cfg)}
+        stft, own, late = self.cfg["stft"], self.own, None
+        if own["late_reward"]:
+            spec, x = features(noisy, self.cfg)
+            first, late = add_late(model(x), x, spec, self.cfg)
+            pred = first + late
+            first, late = (synthesis(part, stft, noisy.shape[-1]) for part in (first, late))
+            est = first + late
+        else:
+            est, pred, x = run_model(model, noisy, self.cfg)
+        goal = target_frames(analysis(target, stft["n_fft"], stft), self.cfg)
+        terms = {"frames": sum_loss(pred, goal, self.cfg) if own["late_channels"] else loss_fn(pred, x, goal, self.cfg)}
         total = own["frame_weight"] * terms["frames"] / own["frame_scale"]
         if self.estoi is not None:
             terms["estoi"] = -self.estoi(est, target).mean()
@@ -203,6 +243,10 @@ class Loss:
             for name, value in zip(("speech", "pause"), scores):
                 terms[name] = value
                 total = total + own[f"{name}_weight"] * (own["snr_goal"] - value) / own["snr_scale"]
+        if late is not None:
+            terms["late_low"] = late_role(late, first, target, own["late_range"], self.cfg["data"]["sample_rate"],
+                                          own["snr_goal"])
+            total = total + own["late_reward"] * (own["snr_goal"] - terms["late_low"]) / own["snr_scale"]
         if self.words is not None:
             terms["words"] = self.words(est, target)
             total = total + own["words_weight"] * terms["words"] / own["words_scale"]
@@ -234,9 +278,10 @@ def train(cfg):
     if tr["seed"] >= 0:
         random.seed(tr["seed"])
         torch.manual_seed(tr["seed"])
-    device = get_device(cfg)
+    device, fresh = get_device(cfg), False
     print(f"Using device: {describe_device(device)}")
     if tr["init_from"]:
+        asked = {k: v for k, v in cfg["twomic"].items() if k in ("late_channels", "late_frames", "late_taps", "late_bins")}
         bound, hum_filter = cfg["model"]["mask_bound"], cfg["twomic"]["hum_filter"]
         share = cfg["twomic"]["init_share"]
         model, cfg = load_checkpoint(resolve_path(tr["init_from"]), cfg, device)
@@ -247,6 +292,9 @@ def train(cfg):
         if share < 1:
             print(f"Starting from {share:.0%} of {tr['init_from']} and {1 - share:.0%} of fresh weights")
             blend(model, make_model(cfg).to(device), share)
+        if asked["late_channels"] and not cfg["twomic"]["late_channels"]:
+            cfg["twomic"].update(asked)
+            model, fresh = with_late(model, cfg).to(device), True
     else:
         model = make_model(cfg).to(device)
     print_config(cfg, ("twomic", "target", "scene", "stft", "model", "tcn", "train", "pesq"))
@@ -259,6 +307,13 @@ def train(cfg):
         raise SystemExit(f"{len(scenes)} training scenes of at least pesq.crop_seconds don't fill a batch of {size}")
     print(f"  train: {len(scenes)} scenes   val: {len(val)} scenes\n"
           f"  {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M parameters")
+    if cfg["twomic"]["late_only"]:
+        if not cfg["twomic"]["late_channels"] or not tr["init_from"]:
+            raise SystemExit("twomic.late_only needs a late output (twomic.late_channels) and a trained first one "
+                             "(train.init_from)")
+        model.first.requires_grad_(False)
+    if cfg["twomic"]["late_taps"] and cfg["twomic"]["late_channels"] and (fresh or not tr["init_from"]):
+        even_out(model, scenes, cfg, device)
     opt, criterion = make_optimizer(model, tr), Loss(cfg, device)
     saver = CheckpointSaver(tr["save_checkpoints"], out_dir, higher_is_better=False, metric="val_loss")
     batches = range(0, len(scenes) - size + 1, size)

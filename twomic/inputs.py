@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from denoiser import pipeline
-from denoiser.features import analysis, compress, synthesis, to_frames
+from denoiser.features import analysis, compress, from_frames, magnitude, synthesis, to_frames
 from denoiser.nets import TCN
 
 from .hum import remove_hum
@@ -105,10 +105,57 @@ class Stepper:
         return y.reshape(*x.shape[:-1], y.shape[-1])
 
 
+def late_size(cfg):
+    """How many numbers per frame the late network gives."""
+    own = cfg["twomic"]
+    return 2 * (2 * own["late_bins"]) ** 2 * own["late_taps"] if own["late_taps"] else pipeline.io_sizes(cfg)[1]
+
+
+def low_past(heard, first, cfg):
+    """(..., T, n): the low bins of the last twomic.late_taps frames, of the sound heard and of the first output."""
+    taps, bins = cfg["twomic"]["late_taps"], cfg["twomic"]["late_bins"]
+    low = torch.cat([to_frames(s[..., :bins, :]) for s in (heard, first)], dim=-1)  # (..., T, 4 bins)
+    return torch.stack([F.pad(low, (0, 0, k, 0))[..., :low.shape[-2], :] for k in range(taps)], dim=-2).flatten(-2)
+
+
+def mixed(weights, heard, first, cfg):
+    """The late output of twomic.late_taps, (..., F, T): each low bin's real and
+    imaginary part is a weighted sum of all in low_past. The weights (..., T, late_size) are the network's."""
+    bins = cfg["twomic"]["late_bins"]
+    out = torch.einsum("...ti,...toi->...to", low_past(heard, first, cfg), weights.unflatten(-1, (2 * bins, -1)))
+    return F.pad(from_frames(out), (0, 0, 0, heard.shape[-2] - bins))
+
+
+def add_late(pred, x, spec, cfg):
+    """model.TwoOutputs' output -> the spectra (..., F, T) of both outputs, to be added.
+    The late one was made from the frame twomic.late_frames ago and works on that
+    frame's spectrum (and with late_taps on those before it), so adding them here is the
+    same as playing the second sound that much later. It isn't compressed: near silence,
+    where the late output starts, a compressed one would hardly learn."""
+    first, late = pred.split([pipeline.io_sizes(cfg)[1], late_size(cfg)], dim=-1)
+    shift = cfg["twomic"]["late_frames"]
+    first = pipeline.output_spec(first, x, spec, cfg)
+    heard, before = (F.pad(s, (shift, 0))[..., :spec.shape[-1]] for s in (spec, first))
+    if cfg["twomic"]["late_taps"]:
+        return first, mixed(late, heard, before.detach(), cfg)
+    return first, from_frames(pipeline.bound_mask(late, cfg["model"]["mask_bound"])) * heard
+
+
+def sum_loss(out, target, cfg):
+    """pipeline.loss_fn for a finished spectrum: only the sum is judged."""
+    est = to_frames(out * (out.real ** 2 + out.imag ** 2 + 1e-8) ** ((cfg["model"]["compress"] - 1) / 2))
+    w = cfg["model"]["mag_weight"]
+    return (1 - w) * F.mse_loss(est, target) + w * F.mse_loss(magnitude(est), magnitude(target))
+
+
 def run_model(model, wavs, cfg):
     """Noisy (..., mics, samples) -> microphone 0 denoised (..., samples), and
-    the model's output and input frames, for the frame loss."""
+    the model's output and input frames, for the frame loss. With
+    twomic.late_channels the finished spectrum instead of the output frames."""
     spec, x = features(wavs, cfg)
+    if cfg["twomic"]["late_channels"]:
+        out = sum(add_late(model(x), x, spec, cfg))
+        return synthesis(out, cfg["stft"], wavs.shape[-1]), out, x
     if not cfg["twomic"]["loop"]:
         pred = model(x)
     elif model.training:
